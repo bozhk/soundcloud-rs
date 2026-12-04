@@ -61,6 +61,22 @@ impl Queue {
         self.tracks.len() > before
     }
 
+    /// Moves a track so that it ends up at `to`; what plays keeps playing.
+    pub fn move_track(&mut self, from: usize, to: usize) {
+        let len = self.tracks.len();
+        if from >= len || to >= len || from == to {
+            return;
+        }
+        let track = self.tracks.remove(from);
+        self.tracks.insert(to, track);
+        self.index = match self.index {
+            i if i == from => to,
+            i if from < i && i <= to => i - 1,
+            i if to <= i && i < from => i + 1,
+            i => i,
+        };
+    }
+
     /// Leaves only the current track.
     pub fn clear(&mut self) {
         let current: Vec<_> = self.current().cloned().into_iter().collect();
@@ -115,6 +131,20 @@ impl Queue {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn moving_keeps_the_current_track() {
+        let mut q = Queue::default();
+        q.set((1..=4).map(|id| track(id, "hls")).collect(), 1);
+        q.move_track(3, 0);
+        assert_eq!(q.tracks().iter().map(|t| t.id).collect::<Vec<_>>(), [4, 1, 2, 3]);
+        assert_eq!(q.current().unwrap().id, 2);
+        // Moving the playing track itself takes it along; moving one past it shifts the index.
+        q.move_track(2, 3);
+        assert_eq!((q.current().unwrap().id, q.index()), (2, 3));
+        q.move_track(0, 3);
+        assert_eq!((q.current().unwrap().id, q.index()), (2, 2));
+    }
+
     use super::*;
 
     fn track(id: u64, protocol: &str) -> Arc<Track> {

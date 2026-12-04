@@ -27,6 +27,8 @@ pub enum Command {
     Enqueue(Arc<Track>),
     /// Keeps only what is playing.
     ClearQueue,
+    /// Puts a queued track at a new place.
+    MoveInQueue { from: usize, to: usize },
     SetPlaying(bool),
     Toggle,
     Next,
@@ -267,6 +269,9 @@ impl Controller {
             }
             Command::Enqueue(track) => {
                 self.edit_queue(|q| q.append([track]));
+            }
+            Command::MoveInQueue { from, to } => {
+                self.edit_queue(|q| q.move_track(from, to));
             }
             Command::ClearQueue => {
                 self.edit_queue(|q| q.clear());

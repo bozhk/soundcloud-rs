@@ -86,6 +86,7 @@ glyphs! {
     Copy => "copy.svg",
     Enqueue => "enqueue.svg",
     Follow => "follow.svg",
+    Grip => "grip.svg",
     Hd => "hd.svg",
     Heart => "heart.svg",
     Logo => "logo.svg",
