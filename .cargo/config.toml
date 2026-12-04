@@ -1,0 +1,3 @@
+[target.x86_64-unknown-linux-gnu]
+# Linking the big GPUI binary is most of a rebuild; lld is several times faster.
+rustflags = ["-C", "link-arg=-fuse-ld=lld"]

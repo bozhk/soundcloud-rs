@@ -1,0 +1,49 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+default-members = ["crates/sc-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+sc-api = { path = "crates/sc-api" }
+sc-player = { path = "crates/sc-player" }
+sc-core = { path = "crates/sc-core" }
+
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+dirs = "6"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+reqwest = { version = "0.13", features = ["gzip", "json", "query"] }
+bytes = "1"
+
+# UI: gpui-kit pins an exact GPUI build, the image HTTP client must match it.
+gpui-kit = "=0.12.0"
+gpui-http = { package = "gpui-pre-reqwest-client", version = "=0.3.15" }
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev]
+debug = "line-tables-only"
+
+# For everyday use: optimized, but rebuilds in seconds. `cargo run --profile fast`
+[profile.fast]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+incremental = true
+debug = "line-tables-only"
+strip = "none"
+
+[profile.release]
+lto = "thin"
+strip = true

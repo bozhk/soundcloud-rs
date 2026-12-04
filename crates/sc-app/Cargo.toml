@@ -1,0 +1,20 @@
+[package]
+name = "sc-app"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+sc-api.workspace = true
+sc-core.workspace = true
+anyhow.workspace = true
+gpui-kit.workspace = true
+futures-util = "0.3"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+gpui-http.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
