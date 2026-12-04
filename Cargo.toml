@@ -12,6 +12,7 @@ publish = false
 sc-api = { path = "crates/sc-api" }
 sc-player = { path = "crates/sc-player" }
 sc-core = { path = "crates/sc-core" }
+sc-webview = { path = "crates/sc-webview" }
 
 anyhow = "1"
 thiserror = "2"

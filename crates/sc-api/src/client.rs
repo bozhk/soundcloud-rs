@@ -1,11 +1,12 @@
 use std::{collections::HashMap, sync::RwLock, time::Duration};
 
 use futures_util::future::{join_all, try_join_all};
-use reqwest::{Method, RequestBuilder, Response, StatusCode, Url, header::{AUTHORIZATION, COOKIE, REFERER, ORIGIN}};
+use reqwest::{Method, RequestBuilder, Response, StatusCode, Url, header::{AUTHORIZATION, COOKIE}};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 use tokio::sync::Mutex;
 
+use crate::webview::{Helper, Launch};
 use crate::{Comment, Extras, Item, Page, Playlist, Shelf, Suggestion, Track, User, Waveform};
 
 const SITE: &str = "https://soundcloud.com/discover";
@@ -135,6 +136,9 @@ pub struct Client {
     token: RwLock<Option<String>>,
     /// Covers of playlists that came without one, by id.
     covers: RwLock<HashMap<String, Option<String>>>,
+    /// Writes go through a web page when this is set, see [`crate::webview`].
+    launch: RwLock<Option<Launch>>,
+    helper: std::sync::Mutex<Option<Helper>>,
 }
 
 impl Client {
@@ -144,12 +148,17 @@ impl Client {
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(20))
             .build()?;
-        Ok(Self { http, client_id: Mutex::new(None), token: RwLock::new(None), covers: Default::default() })
+        Ok(Self { http, client_id: Mutex::new(None), token: RwLock::new(None), covers: Default::default(), launch: Default::default(), helper: Default::default() })
     }
 
     /// The shared HTTP client, for media downloads.
     pub fn http(&self) -> &reqwest::Client {
         &self.http
+    }
+
+    /// Makes likes, reposts and follows go through a helper that runs them inside a real web page.
+    pub fn set_webview(&self, launch: Launch) {
+        *self.launch.write().unwrap() = Some(launch);
     }
 
     /// The `oauth_token` of a signed-in website session.
@@ -185,7 +194,7 @@ impl Client {
     pub async fn set_liked(&self, user_id: u64, track_id: u64, liked: bool) -> Result<()> {
         let method = if liked { Method::PUT } else { Method::DELETE };
         let url = format!("{API}/users/{user_id}/track_likes/{track_id}");
-        self.send(method, &url, &[]).await.map(drop)
+        self.write(method, &url).await
     }
 
     pub async fn reposted_ids(&self) -> Result<Vec<u64>> {
@@ -199,17 +208,31 @@ impl Client {
     pub async fn set_playlist_liked(&self, user_id: u64, playlist_id: u64, liked: bool) -> Result<()> {
         let method = if liked { Method::PUT } else { Method::DELETE };
         let url = format!("{API}/users/{user_id}/playlist_likes/{playlist_id}");
-        self.send(method, &url, &[]).await.map(drop)
+        self.write(method, &url).await
+    }
+
+    pub async fn reposted_playlist_ids(&self) -> Result<Vec<u64>> {
+        self.ids("me/playlist_reposts/ids").await
+    }
+
+    pub async fn set_playlist_reposted(&self, playlist_id: u64, reposted: bool) -> Result<()> {
+        let method = if reposted { Method::PUT } else { Method::DELETE };
+        self.write(method, &format!("{API}/me/playlist_reposts/{playlist_id}")).await
+    }
+
+    /// Forgets everything that was played.
+    pub async fn clear_history(&self) -> Result<()> {
+        self.write(Method::DELETE, &format!("{API}/me/play-history")).await
     }
 
     pub async fn set_reposted(&self, track_id: u64, reposted: bool) -> Result<()> {
         let method = if reposted { Method::PUT } else { Method::DELETE };
-        self.send(method, &format!("{API}/me/track_reposts/{track_id}"), &[]).await.map(drop)
+        self.write(method, &format!("{API}/me/track_reposts/{track_id}")).await
     }
 
     pub async fn set_following(&self, user_id: u64, following: bool) -> Result<()> {
         let method = if following { Method::POST } else { Method::DELETE };
-        self.send(method, &format!("{API}/me/followings/{user_id}"), &[]).await.map(drop)
+        self.write(method, &format!("{API}/me/followings/{user_id}")).await
     }
 
     pub async fn list(&self, listing: &Listing) -> Result<Page<Item>> {
@@ -359,10 +382,52 @@ impl Client {
 
     /// `timestamp` is where in the track the comment is pinned, in milliseconds.
     pub async fn post_comment(&self, track_id: u64, body: &str, timestamp: u64) -> Result<Comment> {
-        let url = format!("{API}/tracks/{track_id}/comments");
-        let json = serde_json::json!({ "body": body, "timestamp": timestamp });
-        let res = self.send_with(Method::POST, &url, &[], Some(&json)).await?;
-        Ok(serde_json::from_slice(&res.bytes().await?)?)
+        // The API wants these in the URL, not in a JSON body.
+        let url = Url::parse_with_params(
+            &format!("{API}/tracks/{track_id}/comments"),
+            [("body", body), ("timestamp", &timestamp.to_string())],
+        )
+        .map_err(|_| Error::Url)?;
+        Ok(serde_json::from_slice(&self.write_with(Method::POST, url.as_str(), None).await?)?)
+    }
+
+    /// Only the author's own comments can be deleted.
+    pub async fn delete_comment(&self, comment_id: u64) -> Result<()> {
+        self.write(Method::DELETE, &format!("{API}/comments/{comment_id}")).await
+    }
+
+    /// Likes or unlikes a comment. Only the site's GraphQL endpoint knows how.
+    pub async fn set_comment_liked(&self, track_id: u64, comment_id: u64, liked: bool) -> Result<()> {
+        let (name, hash, query) = if liked {
+            (
+                "LikeTrackComment",
+                "3856fdefcb34f1993243c5f44fdcff45cd5d8c8e33ddcf99aa54a7621de5994d",
+                "mutation LikeTrackComment($commentUrn: String!, $trackUrn: String!, $secretToken: String) { __typename upsertInteraction(input: {targetUrn: $commentUrn, parentUrn: $trackUrn, interactionTypeUrn: \"sc:interactiontype:reaction\", interactionTypeValueUrn: \"sc:interactiontypevalue:like\", secretToken: $secretToken}) { __typename } }",
+            )
+        } else {
+            (
+                "UnlikeTrackComment",
+                "a33a2c214acdb32f130e4104c387ea42882bdf1774c3c50364e29c01d1c42f6b",
+                "mutation UnlikeTrackComment($commentUrn: String!, $trackUrn: String!, $secretToken: String) { __typename removeInteraction(input: {targetUrn: $commentUrn, parentUrn: $trackUrn, interactionTypeUrn: \"sc:interactiontype:reaction\", interactionTypeValueUrn: \"sc:interactiontypevalue:like\", secretToken: $secretToken}) }",
+            )
+        };
+        let body = serde_json::json!({
+            "operationName": name,
+            "query": query,
+            "variables": {
+                "commentUrn": format!("soundcloud:comments:{comment_id}"),
+                "trackUrn": format!("soundcloud:tracks:{track_id}"),
+                "secretToken": null,
+            },
+            "extensions": {"persistedQuery": {"version": 1, "sha256Hash": hash}},
+        });
+        let answer = self.write_with(Method::POST, "https://graph.soundcloud.com/graphql", Some(&body)).await?;
+        let answer: Value = serde_json::from_slice(&answer).unwrap_or_default();
+        if answer.get("errors").is_some_and(|e| !e.is_null()) {
+            tracing::warn!("liking a comment: {answer}");
+            return Err(Error::Status(StatusCode::BAD_REQUEST));
+        }
+        Ok(())
     }
 
     /// The user, track or playlist behind a soundcloud.com link.
@@ -400,6 +465,51 @@ impl Client {
         Ok(serde_json::from_slice(&res.bytes().await?)?)
     }
 
+    /// A change on the account. The bot protection only lets these through from a browser, so
+    /// they run in the helper if there is one.
+    async fn write(&self, method: Method, url: &str) -> Result<()> {
+        self.write_with(method, url, None).await.map(drop)
+    }
+
+    /// Like [`Self::write`], with a JSON body, and gives back what the API answered.
+    async fn write_with(&self, method: Method, url: &str, json: Option<&Value>) -> Result<Vec<u8>> {
+        let Some(launch) = self.launch.read().unwrap().clone() else {
+            let res = self.send_with(method, url, &[], json).await?;
+            return Ok(res.bytes().await?.to_vec());
+        };
+        let json = json.map(Value::to_string);
+        let token = self.token.read().unwrap().clone().ok_or(Error::Unauthorized)?;
+        let client_id = self.client_id(None).await?;
+        let mut url = Url::parse(url).map_err(|_| Error::Url)?;
+        if url.host_str() == Some("api-v2.soundcloud.com") {
+            url.query_pairs_mut().append_pair("client_id", &client_id);
+        }
+        let url = url.to_string();
+        let (status, answer) = tokio::task::block_in_place(|| -> std::io::Result<(u16, String)> {
+            let mut slot = self.helper.lock().unwrap();
+            if slot.as_ref().is_none_or(|h| h.token() != token) {
+                *slot = Some(Helper::start(&launch, &token)?);
+            }
+            let result = slot.as_mut().expect("just started").call(method.as_str(), &url, json.as_deref());
+            if result.is_err() {
+                *slot = None;
+            }
+            if let Ok((status, body)) = &result {
+                tracing::debug!("{method} {url}: {status} {}", body.chars().take(200).collect::<String>());
+            }
+            result
+        })
+        .map_err(|e| {
+            tracing::warn!("the web view helper: {e}");
+            Error::Status(StatusCode::SERVICE_UNAVAILABLE)
+        })?;
+        match StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY) {
+            s if s.is_success() => Ok(answer.into_bytes()),
+            StatusCode::UNAUTHORIZED => Err(Error::Unauthorized),
+            s => Err(Error::Status(s)),
+        }
+    }
+
     async fn send(&self, method: Method, url: &str, query: &[(&str, &str)]) -> Result<Response> {
         self.send_with(method, url, query, None).await
     }
@@ -418,11 +528,8 @@ impl Client {
             let mut request = request.query(&[("client_id", client_id.as_str())]);
             if let Some(json) = json {
                 request = request.json(json);
-            } else if matches!(method, Method::PUT | Method::DELETE | Method::POST) && url.starts_with(&format!("{API}/")) {
-                // Send empty JSON body for state-changing requests to avoid anti-bot detection
-                request = request.json(&serde_json::json!({}));
             }
-            let res = self.apply_browser_headers(self.authorize(request, url), url).send().await?;
+            let res = self.authorize(request, url).send().await?;
             match res.status() {
                 s if s.is_success() => return Ok(res),
                 // The site rotates its client_id from time to time.
@@ -439,32 +546,8 @@ impl Client {
     /// URLs also come from responses, so make sure the token only goes to the API.
     fn authorize(&self, request: RequestBuilder, url: &str) -> RequestBuilder {
         match &*self.token.read().unwrap() {
-            Some(token) if url.starts_with(&format!("{API}/")) => {
-                // Send token both as Authorization header and as cookie for better compatibility
-                request
-                    .header(AUTHORIZATION, format!("OAuth {token}"))
-                    .header(COOKIE, format!("oauth_token={token}"))
-            }
+            Some(token) if url.starts_with(&format!("{API}/")) => request.header(AUTHORIZATION, format!("OAuth {token}")),
             _ => request,
-        }
-    }
-
-    fn apply_browser_headers(&self, request: RequestBuilder, url: &str) -> RequestBuilder {
-        let request = request
-            .header("Accept", "application/json, text/plain, */*")
-            .header("Accept-Language", "en-US,en;q=0.9")
-            .header(REFERER, "https://soundcloud.com/")
-            .header(ORIGIN, "https://soundcloud.com")
-            .header("DNT", "1")
-            .header("Sec-Fetch-Dest", "empty")
-            .header("Sec-Fetch-Mode", "cors")
-            .header("Sec-Fetch-Site", "same-site");
-
-        // For API requests, add more headers
-        if url.starts_with(&format!("{API}/")) {
-            request.header("X-Requested-With", "XMLHttpRequest")
-        } else {
-            request
         }
     }
 

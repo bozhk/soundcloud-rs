@@ -148,6 +148,7 @@ impl Shell {
                 let tools = match tab {
                     Tab::Likes => Tools::View,
                     Tab::History => Tools::History,
+                    Tab::Playlists => Tools::Owner,
                     _ => Tools::Filter,
                 };
                 (listing(tab.library(me.unwrap_or_default())), view, Some(tab.intro()), tools)

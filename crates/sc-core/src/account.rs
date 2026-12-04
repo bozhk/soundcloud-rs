@@ -20,6 +20,8 @@ pub struct Account {
     pub reposts: HashSet<u64>,
     /// Playlist ids.
     pub playlist_likes: HashSet<u64>,
+    /// Playlist ids.
+    pub playlist_reposts: HashSet<u64>,
     /// User ids.
     pub followings: HashSet<u64>,
 }
@@ -80,10 +82,11 @@ impl Core {
     async fn load_account(&self) -> sc_api::Result<()> {
         let user = self.api().me().await?;
         let api = self.api();
-        let (likes, reposts, playlists, followings) = tokio::join!(
+        let (likes, reposts, playlists, playlist_reposts, followings) = tokio::join!(
             api.liked_ids(),
             api.reposted_ids(),
             api.liked_playlist_ids(),
+            api.reposted_playlist_ids(),
             api.following_ids(user.id)
         );
         let set = |ids: sc_api::Result<Vec<u64>>| {
@@ -95,6 +98,7 @@ impl Core {
             likes: set(likes),
             reposts: set(reposts),
             playlist_likes: set(playlists),
+            playlist_reposts: set(playlist_reposts),
             followings: set(followings),
         };
         self.0.account.send_replace(account);
@@ -120,6 +124,15 @@ impl Core {
         let result = self.api().set_playlist_liked(user, playlist_id, liked).await;
         if result.is_err() {
             self.0.account.send_modify(|a| toggle(&mut a.playlist_likes, playlist_id, !liked));
+        }
+        Ok(result?)
+    }
+
+    pub async fn set_playlist_reposted(&self, playlist_id: u64, reposted: bool) -> Result<()> {
+        self.0.account.send_modify(|a| toggle(&mut a.playlist_reposts, playlist_id, reposted));
+        let result = self.api().set_playlist_reposted(playlist_id, reposted).await;
+        if result.is_err() {
+            self.0.account.send_modify(|a| toggle(&mut a.playlist_reposts, playlist_id, !reposted));
         }
         Ok(result?)
     }

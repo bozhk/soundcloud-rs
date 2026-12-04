@@ -65,6 +65,8 @@ pub enum Aside {
 
 /// The line above each post of the feed.
 const POSTER: Pixels = px(56.);
+/// A line a reposter wrote above the post.
+const CAPTION: Pixels = px(28.);
 
 /// What scrolls away above the list, like the banner of a profile.
 pub struct Header {
@@ -84,6 +86,26 @@ pub enum Tools {
     View,
     /// The filter is in the header, next to what was played recently.
     History,
+    /// Also choose between the playlists made and the ones liked.
+    Owner,
+}
+
+/// Whose playlists are listed in the library.
+#[derive(Clone, Copy, PartialEq)]
+enum Owner {
+    All,
+    Made,
+    Liked,
+}
+
+impl Owner {
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "Wszystkie",
+            Self::Made => "Utworzono",
+            Self::Liked => "Polubiono",
+        }
+    }
 }
 
 /// A line of the list.
@@ -121,6 +143,9 @@ pub struct Collection {
     error: Option<String>,
     load: Option<Task<()>>,
     filter: Entity<InputState>,
+    /// Whether the history is about to be cleared, after the first click.
+    confirm_clear: bool,
+    owner: Owner,
     reply: Entity<InputState>,
     scroll: VirtualListScrollHandle,
     smooth: Smooth,
@@ -162,6 +187,8 @@ impl Collection {
             error: None,
             load: None,
             filter,
+            confirm_clear: false,
+            owner: Owner::All,
             reply,
             scroll: VirtualListScrollHandle::new(),
             smooth: Smooth::default(),
@@ -192,6 +219,7 @@ impl Collection {
         self.items.clear();
         self.opened.clear();
         self.filter.update(cx, |filter, cx| filter.set_value("", window, cx));
+        self.owner = Owner::All;
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.load(cx);
         cx.notify();
@@ -236,7 +264,20 @@ impl Collection {
     fn visible(&self, cx: &App) -> Vec<usize> {
         let filter = self.filter.read(cx).value().trim().to_lowercase();
         let hide_reposts = self.is_feed() && !self.app.read(cx).feed_reposts;
-        let shown = |item: &Item| !(hide_reposts && post_of(item).is_some_and(|p| p.is_repost()));
+        let me = self.app.read(cx).account.user.as_ref().map(|u| u.id);
+        let owner = self.owner;
+        let shown = |item: &Item| {
+            let own = match item {
+                Item::Playlist(p) => Some(p.user.as_ref().map(|u| u.id) == me),
+                _ => None,
+            };
+            let right = match (owner, own) {
+                (Owner::Made, Some(own)) => own,
+                (Owner::Liked, Some(own)) => !own,
+                _ => true,
+            };
+            right && !(hide_reposts && post_of(item).is_some_and(|p| p.is_repost()))
+        };
         let matches = |item: &Item| {
             let (_, title, subtitle) = describe(item, 100);
             title.to_lowercase().contains(&filter) || subtitle.to_lowercase().contains(&filter)
@@ -294,6 +335,28 @@ impl Collection {
                     .child(view("grid", IconName::LayoutGrid, View::Grid))
                     .child(view("list", IconName::List, View::List))
             })
+            .when(header.tools == Tools::Owner, |s| {
+                let this = cx.entity();
+                s.child(
+                    Button::new("owner")
+                        .ghost()
+                        .h(px(36.))
+                        .bg(rgb(SURFACE))
+                        .label(self.owner.label())
+                        .icon(IconName::ChevronDown)
+                        .dropdown_menu(move |m, _, _| {
+                            [Owner::All, Owner::Made, Owner::Liked].into_iter().fold(m, |m, owner| {
+                                let this = this.clone();
+                                m.item(PopupMenuItem::new(owner.label()).on_click(move |_, _, cx| {
+                                    this.update(cx, |this, cx| {
+                                        this.owner = owner;
+                                        cx.notify();
+                                    })
+                                }))
+                            })
+                        }),
+                )
+            })
             .when(header.tools != Tools::History, |s| s.child(self.filter_field()))
             .when(header.tools == Tools::History, |s| s.pb_6())
     }
@@ -310,11 +373,20 @@ impl Collection {
     }
 
     /// Next to the title above what was played recently.
-    fn history_tools(&self) -> Div {
-        let clear = link("clear-history", "Wyczyść całą historię", TEXT, MUTED)
-            .font_semibold()
-            // Too much to lose to a stray click here; the site asks first.
-            .on_click(|_, _, cx| cx.open_url("https://soundcloud.com/you/history"));
+    fn history_tools(&self, cx: &mut Context<Self>) -> Div {
+        let label = if self.confirm_clear { "Na pewno? Kliknij jeszcze raz" } else { "Wyczyść całą historię" };
+        let clear = link("clear-history", label, TEXT, MUTED).font_semibold().on_click(cx.listener(
+            // Too much to lose to a stray click, so it takes two.
+            |this, _, window, cx| {
+                if !std::mem::replace(&mut this.confirm_clear, true) {
+                    return cx.notify();
+                }
+                this.confirm_clear = false;
+                this.items.clear();
+                cx.notify();
+                this.app.update(cx, |app, cx| app.clear_history(window, cx));
+            },
+        ));
         let tools = h_flex().h(heads::SECTION).justify_end().gap_3().child(clear).child(self.filter_field());
         div().absolute().top(heads::TABS).left_0().right_0().child(container().child(tools))
     }
@@ -371,7 +443,7 @@ impl Collection {
                         .h(height)
                         .child(div().h(header.height).child(view))
                         .child(container().child(self.title_row(header, window, cx)))
-                        .when(header.tools == Tools::History, |s| s.child(self.history_tools()))
+                        .when(header.tools == Tools::History, |s| s.child(self.history_tools(cx)))
                 }
                 Row::Cards(at) => {
                     let cards = visible.iter().skip(at).take(columns).map(|&i| {
@@ -607,7 +679,13 @@ impl Collection {
                                             }),
                                     ),
                             )
-                            .children(track.as_ref().map(|track| details(track, locked, !feed))),
+                            .children(match item {
+                                Item::Track(track) => {
+                                    Some(details(track.posted_at(), track.genre.as_ref(), locked, !feed))
+                                }
+                                Item::Playlist(p) if matches!(self.aside, Aside::Search(..)) => Some(details(p.made_at(), p.genre.as_ref(), false, true)),
+                                _ => None,
+                            }),
                     )
                     .children(wave.map(|wave| div().mb(-tag).child(wave)))
                     .children(reply)
@@ -670,7 +748,8 @@ impl Collection {
             (false, true) => "opublikował playlistę",
         };
         let when = ago(&post.created_at).unwrap_or_default();
-        h_flex()
+        let caption = post.caption.clone().filter(|c| !c.trim().is_empty());
+        let header = h_flex()
             .h(POSTER)
             .pb_2()
             .gap_1()
@@ -684,7 +763,10 @@ impl Collection {
                     .on_click(move |_, _, cx| go(&app, Route::user(&user), cx)),
             )
             .when(post.is_repost(), |s| s.child(Icon::new(Glyph::Repost).with_size(px(16.))))
-            .child(div().flex_none().child(format!("{what} {when}")))
+            .child(div().flex_none().child(format!("{what} {when}")));
+        v_flex().child(header).when_some(caption, |s, text| {
+            s.child(div().h(CAPTION).overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(rgb(TEXT)).child(text))
+        })
     }
 
     /// "↻ name" after the artist of something a user reposted.
@@ -814,6 +896,8 @@ impl Collection {
         };
         // Posts of the feed are a little closer together.
         let poster = if self.is_feed() && post_of(item).is_some() { POSTER - px(8.) } else { px(0.) };
+        let caption = post_of(item).filter(|p| self.is_feed() && p.caption.as_ref().is_some_and(|c| !c.trim().is_empty()));
+        let poster = poster + if caption.is_some() { CAPTION } else { px(0.) };
         // The field, its margins and the gap.
         let reply = if self.has_reply(item, cx) { px(36. + 20. + 8. + 12.) } else { px(0.) };
         content.max(COVER) + LIST_GAP + poster + reply
@@ -964,8 +1048,9 @@ pub fn playlist_actions(playlist: &Arc<Playlist>, counts: bool, app: &Entity<App
     let id = move |what: &str| SharedString::from(format!("{what}-{key}"));
     let liked = is_liked(&Item::Playlist(playlist.clone()), app.read(cx));
     let (like, number, queue) = (app.clone(), playlist.id.parse::<u64>().ok(), app.clone());
-    let (open, reposts, copy) =
-        (playlist.permalink_url.clone(), playlist.permalink_url.clone(), playlist.permalink_url.clone());
+    let reposted = number.is_some_and(|n| app.read(cx).account.playlist_reposts.contains(&n));
+    let repost = app.clone();
+    let (open, copy) = (playlist.permalink_url.clone(), playlist.permalink_url.clone());
     let queued = playlist.id.clone();
     h_flex()
         .gap_4()
@@ -977,9 +1062,12 @@ pub fn playlist_actions(playlist: &Arc<Playlist>, counts: bool, app: &Entity<App
             },
         ))
         .child(
-            // Only the website can repost a playlist.
-            chip(id("repost"), Glyph::Repost, playlist.reposts_count.filter(|n| counts && *n > 0).map(count), false)
-                .on_click(move |_, _, cx| cx.open_url(&reposts)),
+            chip(id("repost"), Glyph::Repost, playlist.reposts_count.filter(|n| counts && *n > 0).map(count), reposted)
+                .on_click(move |_, window, cx| {
+                    if let Some(id) = number {
+                        repost.update(cx, |app, cx| app.toggle(Toggle::RepostPlaylist, id, window, cx));
+                    }
+                }),
         )
         .child(chip(id("share"), Glyph::Share, None, false).on_click(move |_, _, cx| cx.open_url(&open)))
         .child(chip(id("copy"), Glyph::Copy, None, false).on_click(move |_, _, cx| {
@@ -997,14 +1085,14 @@ pub fn badge(text: String, bottom: Pixels) -> Div {
 }
 
 /// Date, genre and whether the track only plays in the browser.
-fn details(track: &Track, locked: bool, date: bool) -> Div {
-    let genre = track.genre.as_ref().filter(|g| !g.is_empty());
+fn details(when: Option<&str>, genre: Option<&String>, locked: bool, date: bool) -> Div {
+    let genre = genre.filter(|g| !g.is_empty());
     v_flex()
         .items_end()
         .gap_1()
         .text_xs()
         .text_color(rgb(MUTED))
-        .children(track.posted_at().and_then(ago).filter(|_| date))
+        .children(when.and_then(ago).filter(|_| date))
         .when(locked, |s| {
             s.child(h_flex().gap_1().child(Icon::new(IconName::Lock).xsmall()).child("tylko w przeglądarce"))
         })

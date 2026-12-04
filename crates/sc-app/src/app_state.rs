@@ -37,6 +37,8 @@ pub struct AppState {
     users: HashMap<u64, Option<Arc<User>>>,
     /// Newest first, by track id; `None` while loading.
     comments: HashMap<u64, Option<Arc<[Comment]>>>,
+    /// Comments liked from here; the site does not say which ones were liked before.
+    pub liked_comments: std::collections::HashSet<u64>,
     /// What only the site's own page of a track tells; `None` while loading.
     extras: HashMap<u64, Option<Arc<Extras>>>,
     /// First page of lists shown in short, by listing; `None` while loading.
@@ -57,6 +59,7 @@ pub enum Toggle {
     Like,
     LikePlaylist,
     Repost,
+    RepostPlaylist,
     Follow,
 }
 
@@ -77,6 +80,7 @@ impl AppState {
             waveforms: HashMap::new(),
             users: HashMap::new(),
             comments: HashMap::new(),
+            liked_comments: Default::default(),
             extras: HashMap::new(),
             previews: HashMap::new(),
             playlists: HashMap::new(),
@@ -138,6 +142,7 @@ impl AppState {
             Toggle::Like => &self.account.likes,
             Toggle::LikePlaylist => &self.account.playlist_likes,
             Toggle::Repost => &self.account.reposts,
+            Toggle::RepostPlaylist => &self.account.playlist_reposts,
             Toggle::Follow => &self.account.followings,
         }
         .contains(&id);
@@ -149,6 +154,7 @@ impl AppState {
                 Toggle::Like => core.set_liked(id, on).await,
                 Toggle::LikePlaylist => core.set_playlist_liked(id, on).await,
                 Toggle::Repost => core.set_reposted(id, on).await,
+                Toggle::RepostPlaylist => core.set_playlist_reposted(id, on).await,
                 Toggle::Follow => core.set_following(id, on).await,
             }
         });
@@ -423,6 +429,70 @@ impl AppState {
                     let old = this.comments.get(&id).cloned().flatten().unwrap_or_default();
                     let comments: Vec<_> = std::iter::once(comment).chain(old.iter().cloned()).collect();
                     this.comments.insert(id, Some(comments.into()));
+                    cx.notify();
+                }
+                Ok(Err(e)) if needs_browser(&e) => this.refused(window, cx),
+                Ok(Err(e)) => window.push_notification(e.to_string(), cx),
+                Err(e) => window.push_notification(e.to_string(), cx),
+            });
+        })
+        .detach();
+    }
+
+    pub fn clear_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let core = self.core.clone();
+        let request = core.runtime().clone().spawn(async move { core.api().clear_history().await });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Err(e)) = request.await else { return };
+            let _ = this.update_in(cx, |_, window, cx| window.push_notification(e.to_string(), cx));
+        })
+        .detach();
+    }
+
+    /// Deletes one of the signed-in user's comments.
+    pub fn like_comment(&mut self, track_id: u64, comment_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.account.user.is_none() {
+            return self.sign_in(None, window, cx);
+        }
+        let liked = !self.liked_comments.contains(&comment_id);
+        let flip = move |this: &mut Self, on: bool| {
+            if on { this.liked_comments.insert(comment_id) } else { this.liked_comments.remove(&comment_id) };
+        };
+        flip(self, liked);
+        cx.notify();
+        let core = self.core.clone();
+        let request = core
+            .runtime()
+            .clone()
+            .spawn(async move { core.api().set_comment_liked(track_id, comment_id, liked).await });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = request.await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(Ok(())) => {}
+                other => {
+                    flip(this, !liked);
+                    cx.notify();
+                    match other {
+                        Ok(Err(e)) => window.push_notification(e.to_string(), cx),
+                        Err(e) => window.push_notification(e.to_string(), cx),
+                        Ok(Ok(())) => {}
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn delete_comment(&mut self, track_id: u64, comment_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let core = self.core.clone();
+        let request = core.runtime().clone().spawn(async move { core.api().delete_comment(comment_id).await });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = request.await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(Ok(())) => {
+                    let old = this.comments.get(&track_id).cloned().flatten().unwrap_or_default();
+                    let comments: Vec<_> = old.iter().filter(|c| c.id != comment_id).cloned().collect();
+                    this.comments.insert(track_id, Some(comments.into()));
                     cx.notify();
                 }
                 Ok(Err(e)) if needs_browser(&e) => this.refused(window, cx),

@@ -153,6 +153,9 @@ pub struct Post {
     pub created_at: String,
     /// Who posted or reposted it.
     pub user: User,
+    /// What the reposter wrote above it.
+    #[serde(default)]
+    pub caption: Option<String>,
 }
 
 impl Post {
@@ -250,6 +253,9 @@ pub struct Playlist {
     #[serde(default)]
     pub is_album: bool,
     release_date: Option<String>,
+    pub genre: Option<String>,
+    created_at: Option<String>,
+    display_date: Option<String>,
     /// The first few tracks, if SoundCloud sent any along.
     #[serde(default, rename = "tracks", deserialize_with = "complete_tracks")]
     pub preview: Vec<Arc<Track>>,
@@ -260,6 +266,11 @@ pub struct Playlist {
 impl Playlist {
     pub fn title(&self) -> &str {
         self.short_title.as_deref().filter(|t| !t.is_empty()).unwrap_or(&self.title)
+    }
+
+    /// When it was made, for lists that show a date.
+    pub fn made_at(&self) -> Option<&str> {
+        self.display_date.as_deref().or(self.created_at.as_deref())
     }
 
     pub fn updated_at(&self) -> Option<&str> {

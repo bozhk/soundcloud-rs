@@ -1,0 +1,10 @@
+[package]
+name = "sc-webview"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+tao = "0.33"
+wry = "0.50"

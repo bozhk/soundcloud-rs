@@ -102,8 +102,14 @@ impl Core {
         let (commands, commands_rx) = mpsc::unbounded_channel();
         let (state, state_rx) =
             watch::channel(State { volume: config.volume, repeat: config.repeat, ..State::default() });
+        let api = Client::new()?;
+        // Changes on the account must come from a web page, see `sc-webview`.
+        if let Ok(program) = std::env::current_exe() {
+            let profile = dir.join("webview");
+            api.set_webview(sc_api::Launch { program, args: vec![sc_webview::FLAG.into(), profile.into()] });
+        }
         let core = Self(Arc::new(Inner {
-            api: Client::new()?,
+            api,
             player,
             dir,
             config: watch::Sender::new(config),

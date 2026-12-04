@@ -58,8 +58,8 @@ fn elapsed(seconds: i64) -> String {
         (365 * 86400, ["rok", "lata", "lat"]),
         (30 * 86400, ["miesiąc", "miesiące", "miesięcy"]),
         (86400, ["dzień", "dni", "dni"]),
-        (3600, ["godzinę", "godziny", "godzin"]),
-        (60, ["minutę", "minuty", "minut"]),
+        (3600, ["godzina", "godziny", "godzin"]),
+        (60, ["minuta", "minuty", "minut"]),
     ];
     let found = units.into_iter().find(|(size, _)| seconds >= *size);
     found.map_or("przed chwilą".into(), |(size, words)| {

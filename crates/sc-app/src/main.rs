@@ -80,6 +80,11 @@ fn resolve(runtime: &tokio::runtime::Runtime, core: &Core, url: &str, tab: Tab) 
 }
 
 fn main() -> Result<()> {
+    // The web view that makes changes on the account is this same program, started again.
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|a| a == sc_webview::FLAG) {
+        sc_webview::run(args.next().expect("a profile directory").into());
+    }
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
             "warn,symphonia=error,symphonia_core=error,sc_core=info,sc_player=info".into()

@@ -1,5 +1,6 @@
 //! A track's own page: the big header, the comments and what belongs to the track.
 
+use crate::theme::ORANGE;
 use std::sync::Arc;
 
 use gpui_kit::{
@@ -355,10 +356,14 @@ impl TrackPage {
 
     fn comment(&self, comment: &Comment, likes: u64, cx: &Context<Self>) -> Div {
         let (name, body) = (comment.user.username.clone(), comment.body.clone());
-        let page = self.track.as_ref().map(|t| t.permalink_url.clone()).unwrap_or_default();
         let current = self.track.as_ref().is_some_and(|t| self.app.read(cx).is_current(&Item::Track(t.clone())));
         let at = comment.timestamp.map(std::time::Duration::from_millis);
         let dot = || div().child("·");
+        let mine = self.app.read(cx).account.user.as_ref().is_some_and(|u| u.id == comment.user.id);
+        let (app, track_id, comment_id) = (self.app.clone(), self.track.as_ref().map(|t| t.id), comment.id);
+        let liked = self.app.read(cx).liked_comments.contains(&comment.id);
+        let likes = likes + u64::from(liked);
+        let like_app = self.app.clone();
         h_flex()
             .items_start()
             .gap_1()
@@ -431,8 +436,15 @@ impl TrackPage {
                                 .icon(Icon::new(Glyph::More).with_size(px(16.)))
                                 .dropdown_menu(move |m, _, _| {
                                     let body = body.clone();
-                                    m.item(PopupMenuItem::new("Kopiuj komentarz").on_click(move |_, _, cx| {
+                                    let menu = m.item(PopupMenuItem::new("Kopiuj komentarz").on_click(move |_, _, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(body.clone()));
+                                    }));
+                                    let (app, Some(track_id)) = (app.clone(), track_id) else { return menu };
+                                    if !mine {
+                                        return menu;
+                                    }
+                                    menu.item(PopupMenuItem::new("Usuń komentarz").on_click(move |_, window, cx| {
+                                        app.update(cx, |app, cx| app.delete_comment(track_id, comment_id, window, cx));
                                     }))
                                 }),
                         ),
@@ -448,10 +460,14 @@ impl TrackPage {
                     .text_xs()
                     .font_bold()
                     .cursor_pointer()
+                    .when(liked, |s| s.text_color(rgb(ORANGE)))
                     .child(h_flex().h_6().child(Icon::new(IconName::Heart).with_size(px(16.))))
                     .when(likes > 0, |s| s.child(div().mt_1().child(count(likes))))
-                    // Only the website can like a comment.
-                    .on_click(move |_, _, cx| cx.open_url(&page)),
+                    .on_click(move |_, window, cx| {
+                        if let Some(track) = track_id {
+                            like_app.update(cx, |app, cx| app.like_comment(track, comment_id, window, cx));
+                        }
+                    }),
             )
     }
 
